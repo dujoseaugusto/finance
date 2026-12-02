@@ -8,10 +8,25 @@ const { Client, LocalAuth } = require('whatsapp-web.js');
 const groupName = process.env.NOME_DO_GRUPO;
 const webhookUrl = process.env.WEBHOOK_URL;
 const pendingBotReplies = new Map();
-const pendingAccountListRequests = new Map();
+const pendingConsultationRequests = new Map();
 const outgoingImagesBeingChecked = new Set();
-const accountListRequestTimeoutMs = 5 * 60 * 1000;
-const accountListPrompt = 'Deseja consultar as contas fixas do mês? Responda SIM para consultar.';
+const consultationRequestTimeoutMs = 5 * 60 * 1000;
+const consultationMenuPrompt = [
+  'Qual consulta deseja realizar?',
+  '1 - Consultar as contas fixas do mês',
+  '2 - Consultar produtos por palavra',
+  'Responda 1 ou 2.',
+].join('\n');
+const productSearchPrompt = 'Digite a palavra ou o nome do produto que deseja pesquisar. Para voltar, digite MENU.';
+const productSearchContinuePrompt = 'Para consultar outro produto, envie uma nova palavra. Digite MENU para voltar às opções.';
+const consultationRequestStates = {
+  MENU: 'menu',
+  PRODUCT_SEARCH: 'product_search',
+};
+const currencyFormatter = new Intl.NumberFormat('pt-BR', {
+  style: 'currency',
+  currency: 'BRL',
+});
 
 function log(level, event, details = {}) {
   const write = level === 'error'
@@ -61,23 +76,23 @@ function getAccountListRequestKey(chatId, msg) {
   return `${chatId}:${senderId || 'unknown-sender'}`;
 }
 
-function setPendingAccountListRequest(key) {
-  const pending = pendingAccountListRequests.get(key);
+function setPendingConsultationRequest(key, state) {
+  const pending = pendingConsultationRequests.get(key);
   if (pending?.timer) {
     clearTimeout(pending.timer);
   }
 
-  const timer = setTimeout(() => pendingAccountListRequests.delete(key), accountListRequestTimeoutMs);
+  const timer = setTimeout(() => pendingConsultationRequests.delete(key), consultationRequestTimeoutMs);
   timer.unref();
-  pendingAccountListRequests.set(key, { timer });
+  pendingConsultationRequests.set(key, { state, timer });
 }
 
-function clearPendingAccountListRequest(key) {
-  const pending = pendingAccountListRequests.get(key);
+function clearPendingConsultationRequest(key) {
+  const pending = pendingConsultationRequests.get(key);
   if (pending?.timer) {
     clearTimeout(pending.timer);
   }
-  pendingAccountListRequests.delete(key);
+  pendingConsultationRequests.delete(key);
 }
 
 async function sendBotReply(msg, chatId, text, correlationId, eventPrefix = 'reply') {
@@ -135,6 +150,78 @@ async function listOpenItems(correlationId) {
   return items.length
     ? items.map((item) => `${item.statusIcone} ${item.nome.trim()}`).join('\n')
     : 'Nenhuma conta encontrada para este mês.';
+}
+
+async function searchProducts(query, correlationId) {
+  const requestStartedAt = Date.now();
+  log('info', 'product_search_request_started', { correlationId });
+  let response;
+  try {
+    response = await axios.post(webhookUrl, {
+      acao: 'consultarProdutos',
+      q: query,
+    });
+  } catch (error) {
+    log('error', 'product_search_request_failed', {
+      correlationId,
+      durationMs: Date.now() - requestStartedAt,
+      ...getErrorDetails(error),
+    });
+    throw error;
+  }
+
+  const result = response.data;
+  const items = result?.itens;
+  if (
+    typeof result?.consulta !== 'string'
+    || !Array.isArray(result?.abasConsultadas)
+    || result.abasConsultadas.some((sheet) => typeof sheet !== 'string')
+    || !Number.isFinite(result?.total)
+    || !Array.isArray(items)
+    || items.some((item) => (
+      typeof item?.produto !== 'string'
+      || !item.produto.trim()
+      || !Number.isFinite(item.qtd)
+      || typeof item.local !== 'string'
+      || !Number.isFinite(item.valor)
+      || !Number.isFinite(item.valorUnitario)
+    ))
+  ) {
+    const error = new Error('Resposta inválida ao consultar produtos.');
+    log('error', 'product_search_response_invalid', {
+      correlationId,
+      durationMs: Date.now() - requestStartedAt,
+    });
+    throw error;
+  }
+
+  log('info', 'product_search_request_completed', {
+    correlationId,
+    httpStatus: response.status,
+    itemCount: items.length,
+    durationMs: Date.now() - requestStartedAt,
+  });
+
+  if (!items.length) {
+    return `Nenhum produto encontrado para "${result.consulta}".`;
+  }
+
+  const header = [
+    `Consulta: ${result.consulta}`,
+    `Total: ${result.total}`,
+    ...(result.abasConsultadas.length
+      ? [`Abas consultadas: ${result.abasConsultadas.join(', ')}`]
+      : []),
+  ];
+  const formattedItems = items.map((item, index) => [
+    `${index + 1}. ${item.produto.trim()}`,
+    `   Quantidade: ${item.qtd}`,
+    `   Local: ${item.local}`,
+    `   Valor: ${currencyFormatter.format(item.valor)}`,
+    `   Valor unitário: ${currencyFormatter.format(item.valorUnitario)}`,
+  ].join('\n'));
+
+  return `${header.join('\n')}\n\n${formattedItems.join('\n\n')}`;
 }
 
 function getSerializedId(value) {
@@ -329,35 +416,105 @@ async function processMessage(msg, correlationId = randomUUID()) {
       return;
     }
 
-    if (pendingAccountListRequests.has(accountListRequestKey) && temTextoValido) {
-      clearPendingAccountListRequest(accountListRequestKey);
-      if (textoMensagem.toLocaleLowerCase('pt-BR') === 'sim') {
-        stage = 'list_open_items';
-        const accountList = await listOpenItems(correlationId);
-        stage = 'send_account_list';
-        await sendBotReply(msg, chatId, accountList, correlationId, 'account_list');
-        return;
+    const pendingConsultation = pendingConsultationRequests.get(accountListRequestKey);
+    if (pendingConsultation && temTextoValido && !temImagem) {
+      const respostaNormalizada = textoMensagem.toLocaleLowerCase('pt-BR');
+      if (pendingConsultation.state === consultationRequestStates.MENU) {
+        if (respostaNormalizada === '1') {
+          clearPendingConsultationRequest(accountListRequestKey);
+          stage = 'list_open_items';
+          const accountList = await listOpenItems(correlationId);
+          stage = 'send_account_list';
+          await sendBotReply(msg, chatId, accountList, correlationId, 'account_list');
+          return;
+        }
+
+        if (respostaNormalizada === '2') {
+          setPendingConsultationRequest(
+            accountListRequestKey,
+            consultationRequestStates.PRODUCT_SEARCH,
+          );
+          stage = 'send_product_search_prompt';
+          try {
+            await sendBotReply(msg, chatId, productSearchPrompt, correlationId, 'product_search_prompt');
+          } catch (error) {
+            clearPendingConsultationRequest(accountListRequestKey);
+            throw error;
+          }
+          return;
+        }
+
+        if (respostaNormalizada === 'menu') {
+          setPendingConsultationRequest(accountListRequestKey, consultationRequestStates.MENU);
+          stage = 'send_consultation_menu';
+          await sendBotReply(msg, chatId, consultationMenuPrompt, correlationId, 'consultation_menu');
+          return;
+        }
+
+        if (temNumeroNoTexto) {
+          clearPendingConsultationRequest(accountListRequestKey);
+        } else {
+          setPendingConsultationRequest(accountListRequestKey, consultationRequestStates.MENU);
+          stage = 'send_consultation_menu';
+          try {
+            await sendBotReply(
+              msg,
+              chatId,
+              `Opção inválida.\n${consultationMenuPrompt}`,
+              correlationId,
+              'consultation_menu',
+            );
+          } catch (error) {
+            clearPendingConsultationRequest(accountListRequestKey);
+            throw error;
+          }
+          return;
+        }
+      }
+
+      if (pendingConsultation.state === consultationRequestStates.PRODUCT_SEARCH) {
+        if (respostaNormalizada === 'menu') {
+          setPendingConsultationRequest(accountListRequestKey, consultationRequestStates.MENU);
+          stage = 'send_consultation_menu';
+          await sendBotReply(msg, chatId, consultationMenuPrompt, correlationId, 'consultation_menu');
+          return;
+        }
+
+        if (temNumeroNoTexto) {
+          clearPendingConsultationRequest(accountListRequestKey);
+        } else {
+          setPendingConsultationRequest(
+            accountListRequestKey,
+            consultationRequestStates.PRODUCT_SEARCH,
+          );
+          stage = 'search_products';
+          const productResults = await searchProducts(textoMensagem, correlationId);
+          stage = 'send_product_search_results';
+          await sendBotReply(
+            msg,
+            chatId,
+            `${productResults}\n\n${productSearchContinuePrompt}`,
+            correlationId,
+            'product_search_results',
+          );
+          return;
+        }
       }
     }
 
     if (!temNumeroNoTexto && !temImagem) {
-      setPendingAccountListRequest(accountListRequestKey);
-      stage = 'send_account_list_prompt';
+      setPendingConsultationRequest(accountListRequestKey, consultationRequestStates.MENU);
+      stage = 'send_consultation_menu';
       try {
-        await sendBotReply(msg, chatId, accountListPrompt, correlationId, 'account_list_prompt');
+        await sendBotReply(msg, chatId, consultationMenuPrompt, correlationId, 'consultation_menu');
       } catch (error) {
-        clearPendingAccountListRequest(accountListRequestKey);
+        clearPendingConsultationRequest(accountListRequestKey);
         throw error;
       }
       return;
     }
 
-    if (!temNumeroNoTexto && !temImagem) {
-      log('info', 'message_ignored_without_number_or_image', { correlationId });
-      return;
-    }
-
-    clearPendingAccountListRequest(accountListRequestKey);
+    clearPendingConsultationRequest(accountListRequestKey);
     log('info', 'message_accepted', { correlationId, hasImage: temImagem });
     stage = 'resolve_sender';
     const contact = msg.fromMe ? null : await msg.getContact();
