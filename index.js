@@ -4,8 +4,25 @@ const { randomUUID } = require('crypto');
 const axios = require('axios');
 const qrcode = require('qrcode-terminal');
 const { Client, LocalAuth } = require('whatsapp-web.js');
+const {
+  buildRegistrarProdutosPayload,
+  enviarRegistrarProdutos,
+  getImageFingerprint,
+  isNotinhasGroup,
+  registrarProdutosFoiSucesso,
+  toImageDataUri,
+} = require('./services/appsScript');
+const { isConsultationTrigger } = require('./utils/consultation');
+const {
+  formatProductSearchResults,
+  isValidProductSearchResponse,
+  normalizeProductSearchResponse,
+  summarizeProductSearchResponse,
+} = require('./utils/productSearchResponse');
 
 const groupName = process.env.NOME_DO_GRUPO;
+const notinhasGroupId = process.env.WHATSAPP_GROUP_NOTINHAS_ID;
+const logNotinhasImageFingerprint = process.env.LOG_NOTINHAS_IMAGE_FINGERPRINT === 'true';
 const webhookUrl = process.env.WEBHOOK_URL;
 const pendingBotReplies = new Map();
 const pendingConsultationRequests = new Map();
@@ -19,6 +36,10 @@ const consultationMenuPrompt = [
 ].join('\n');
 const productSearchPrompt = 'Digite a palavra ou o nome do produto que deseja pesquisar. Para voltar, digite MENU.';
 const productSearchContinuePrompt = 'Para consultar outro produto, envie uma nova palavra. Digite MENU para voltar às opções.';
+const notinhasProductSearchPrompt = 'Digite a palavra ou o nome do produto que deseja pesquisar. Digite SAIR para encerrar a consulta.';
+const notinhasProductSearchContinuePrompt = 'Para consultar outro produto, envie uma nova palavra. Digite SAIR para encerrar a consulta.';
+const notinhasConsultationEndedPrompt = 'Consulta encerrada. Envie uma notinha ou digite CONSULTA para pesquisar produtos.';
+const notinhasConsultationTimeoutPrompt = 'A consulta foi encerrada por inatividade. Digite CONSULTA para iniciar outra busca.';
 const consultationRequestStates = {
   MENU: 'menu',
   PRODUCT_SEARCH: 'product_search',
@@ -76,13 +97,25 @@ function getAccountListRequestKey(chatId, msg) {
   return `${chatId}:${senderId || 'unknown-sender'}`;
 }
 
-function setPendingConsultationRequest(key, state) {
+function setPendingConsultationRequest(key, state, onTimeout) {
   const pending = pendingConsultationRequests.get(key);
   if (pending?.timer) {
     clearTimeout(pending.timer);
   }
 
-  const timer = setTimeout(() => pendingConsultationRequests.delete(key), consultationRequestTimeoutMs);
+  const timer = setTimeout(() => {
+    if (pendingConsultationRequests.get(key)?.timer !== timer) {
+      return;
+    }
+
+    pendingConsultationRequests.delete(key);
+    if (onTimeout) {
+      log('info', 'consultation_request_expired', { state });
+      onTimeout().catch((error) => {
+        log('error', 'consultation_timeout_notification_failed', getErrorDetails(error));
+      });
+    }
+  }, consultationRequestTimeoutMs);
   timer.unref();
   pendingConsultationRequests.set(key, { state, timer });
 }
@@ -109,6 +142,50 @@ async function sendBotReply(msg, chatId, text, correlationId, eventPrefix = 'rep
     throw error;
   }
   log('info', `${eventPrefix}_send_completed`, { correlationId });
+}
+
+async function sendGroupMessage(chatId, text, correlationId, eventPrefix) {
+  updatePendingBotReply(chatId, text, 1);
+  try {
+    log('info', `${eventPrefix}_send_started`, { correlationId });
+    await client.sendMessage(chatId, text);
+  } catch (error) {
+    updatePendingBotReply(chatId, text, -1);
+    log('error', `${eventPrefix}_send_failed`, {
+      correlationId,
+      ...getErrorDetails(error),
+    });
+    throw error;
+  }
+  log('info', `${eventPrefix}_send_completed`, { correlationId });
+}
+
+async function downloadImageMedia(msg, correlationId) {
+  const imageDownloadStartedAt = Date.now();
+  let media;
+  try {
+    log('info', 'image_download_started', { correlationId });
+    media = await msg.downloadMedia();
+  } catch (error) {
+    log('error', 'image_download_failed', {
+      correlationId,
+      durationMs: Date.now() - imageDownloadStartedAt,
+      ...getErrorDetails(error),
+    });
+    throw error;
+  }
+
+  if (!media || !media.mimetype?.startsWith('image/')) {
+    log('error', 'image_download_invalid_result', { correlationId });
+    return null;
+  }
+
+  log('info', 'image_download_completed', {
+    correlationId,
+    mimeType: media.mimetype,
+    durationMs: Date.now() - imageDownloadStartedAt,
+  });
+  return media;
 }
 
 async function listOpenItems(correlationId) {
@@ -152,7 +229,7 @@ async function listOpenItems(correlationId) {
     : 'Nenhuma conta encontrada para este mês.';
 }
 
-async function searchProducts(query, correlationId) {
+async function searchProducts(query, correlationId, notinhasGroup = false) {
   const requestStartedAt = Date.now();
   log('info', 'product_search_request_started', { correlationId });
   let response;
@@ -167,32 +244,19 @@ async function searchProducts(query, correlationId) {
       durationMs: Date.now() - requestStartedAt,
       ...getErrorDetails(error),
     });
-    throw error;
+    return 'Não foi possível consultar os produtos agora. Tente novamente.';
   }
 
-  const result = response.data;
+  const result = normalizeProductSearchResponse(response.data);
   const items = result?.itens;
-  if (
-    typeof result?.consulta !== 'string'
-    || !Array.isArray(result?.abasConsultadas)
-    || result.abasConsultadas.some((sheet) => typeof sheet !== 'string')
-    || !Number.isFinite(result?.total)
-    || !Array.isArray(items)
-    || items.some((item) => (
-      typeof item?.produto !== 'string'
-      || !item.produto.trim()
-      || !Number.isFinite(item.qtd)
-      || typeof item.local !== 'string'
-      || !Number.isFinite(item.valor)
-      || !Number.isFinite(item.valorUnitario)
-    ))
-  ) {
-    const error = new Error('Resposta inválida ao consultar produtos.');
+  if (!isValidProductSearchResponse(result)) {
     log('error', 'product_search_response_invalid', {
       correlationId,
+      httpStatus: response.status,
       durationMs: Date.now() - requestStartedAt,
+      ...summarizeProductSearchResponse(result),
     });
-    throw error;
+    return 'A API retornou uma resposta inválida para a consulta. Tente novamente mais tarde.';
   }
 
   log('info', 'product_search_request_completed', {
@@ -202,26 +266,7 @@ async function searchProducts(query, correlationId) {
     durationMs: Date.now() - requestStartedAt,
   });
 
-  if (!items.length) {
-    return `Nenhum produto encontrado para "${result.consulta}".`;
-  }
-
-  const header = [
-    `Consulta: ${result.consulta}`,
-    `Total: ${result.total}`,
-    ...(result.abasConsultadas.length
-      ? [`Abas consultadas: ${result.abasConsultadas.join(', ')}`]
-      : []),
-  ];
-  const formattedItems = items.map((item, index) => [
-    `${index + 1}. ${item.produto.trim()}`,
-    `   Quantidade: ${item.qtd}`,
-    `   Local: ${item.local}`,
-    `   Valor: ${currencyFormatter.format(item.valor)}`,
-    `   Valor unitário: ${currencyFormatter.format(item.valorUnitario)}`,
-  ].join('\n'));
-
-  return `${header.join('\n')}\n\n${formattedItems.join('\n\n')}`;
+  return formatProductSearchResults(result, currencyFormatter, notinhasGroup);
 }
 
 function getSerializedId(value) {
@@ -381,42 +426,156 @@ async function processMessage(msg, correlationId = randomUUID()) {
       return;
     }
 
+    const notinhasGroup = isNotinhasGroup(chatId, notinhasGroupId);
+    const notifyNotinhasConsultationTimeout = notinhasGroup
+      ? () => sendGroupMessage(
+        chatId,
+        notinhasConsultationTimeoutPrompt,
+        randomUUID(),
+        'consultation_timeout',
+      )
+      : undefined;
     const accountListRequestKey = getAccountListRequestKey(chatId, msg);
-    stage = 'resolve_group';
-    log('info', 'group_lookup_started', { correlationId });
-    const currentGroupName = await getCachedGroupName(chatId);
-    log('info', 'group_lookup_completed', {
-      correlationId,
-      matched: currentGroupName === groupName,
-    });
-    if (currentGroupName && currentGroupName !== groupName) {
-      log('warn', 'group_name_mismatch', {
-        correlationId,
-        configuredGroupName: groupName,
-        whatsappGroupName: currentGroupName,
-      });
-    }
-    if (!currentGroupName) {
-      log('warn', 'message_ignored_group_not_in_cache', { correlationId });
-      return;
-    }
-
-    if (currentGroupName !== groupName) {
-      log('info', 'message_ignored_other_group', { correlationId });
-      return;
-    }
-
     const textoMensagem = (msg.body || '').trim();
     const temTextoValido = textoMensagem.length > 0;
     const temImagem = Boolean(msg.hasMedia && msg.type === 'image');
     const temNumeroNoTexto = /\d/.test(textoMensagem);
+    const pendingConsultation = pendingConsultationRequests.get(accountListRequestKey);
+    const consultaSolicitada = isConsultationTrigger(textoMensagem);
+
+    const registrarNotinha = async () => {
+      let imagemBase64 = null;
+
+      if (temImagem) {
+        stage = 'download_image';
+        const media = await downloadImageMedia(msg, correlationId);
+        if (!media) return;
+        if (logNotinhasImageFingerprint && typeof media.data === 'string') {
+          log('info', 'notinha_image_fingerprint', {
+            correlationId,
+            mimeType: media.mimetype,
+            ...getImageFingerprint(media.data),
+          });
+        }
+        imagemBase64 = toImageDataUri(media.mimetype, media.data);
+      }
+
+      const payload = buildRegistrarProdutosPayload({
+        texto: temImagem ? undefined : textoMensagem,
+        imagemBase64,
+      });
+      if (!payload) {
+        log('info', 'notinha_ignored_empty', { correlationId });
+        return;
+      }
+
+      stage = 'registrar_produtos_request';
+      log('info', 'registrar_produtos_request_started', {
+        correlationId,
+        hasImage: Boolean(payload.imagemBase64),
+      });
+      const response = await enviarRegistrarProdutos(payload);
+      const reply = response.mensagem || response.erro;
+      const deleteImageAfterSuccess = temImagem
+        && registrarProdutosFoiSucesso(response.mensagem);
+      if (reply) {
+        stage = 'send_registrar_produtos_reply';
+        await sendBotReply(msg, chatId, reply, correlationId, 'registrar_produtos_reply');
+      }
+      if (deleteImageAfterSuccess) {
+        stage = 'delete_registered_notinha_image';
+        try {
+          await msg.delete(true, false);
+          log('info', 'notinha_image_delete_attempt_completed', {
+            correlationId,
+            everyoneRequested: true,
+          });
+        } catch (error) {
+          log('warn', 'notinha_image_delete_failed', {
+            correlationId,
+            ...getErrorDetails(error),
+            ...(error?.stack ? { errorStack: error.stack } : {}),
+          });
+        }
+      } else if (temImagem) {
+        log('info', 'notinha_image_delete_skipped', {
+          correlationId,
+          reason: response.mensagem || response.erro
+            ? 'backend_response_not_success'
+            : 'backend_response_missing',
+        });
+      }
+      log('info', 'registrar_produtos_request_completed', {
+        correlationId,
+        hasMessage: Boolean(response.mensagem),
+        hasError: Boolean(response.erro),
+      });
+    };
+
+    if (notinhasGroup && temImagem) {
+      clearPendingConsultationRequest(accountListRequestKey);
+      await registrarNotinha();
+      return;
+    }
+
+    if (notinhasGroup && consultaSolicitada) {
+      setPendingConsultationRequest(
+        accountListRequestKey,
+        consultationRequestStates.PRODUCT_SEARCH,
+        notifyNotinhasConsultationTimeout,
+      );
+      stage = 'send_product_search_prompt';
+      try {
+        await sendBotReply(
+          msg,
+          chatId,
+          notinhasProductSearchPrompt,
+          correlationId,
+          'product_search_prompt',
+        );
+      } catch (error) {
+        clearPendingConsultationRequest(accountListRequestKey);
+        throw error;
+      }
+      return;
+    }
+
+    if (notinhasGroup && !pendingConsultation) {
+      await registrarNotinha();
+      return;
+    }
+
+    if (!notinhasGroup) {
+      stage = 'resolve_group';
+      log('info', 'group_lookup_started', { correlationId });
+      const currentGroupName = await getCachedGroupName(chatId);
+      log('info', 'group_lookup_completed', {
+        correlationId,
+        matched: currentGroupName === groupName,
+      });
+      if (currentGroupName && currentGroupName !== groupName) {
+        log('warn', 'group_name_mismatch', {
+          correlationId,
+          configuredGroupName: groupName,
+          whatsappGroupName: currentGroupName,
+        });
+      }
+      if (!currentGroupName) {
+        log('warn', 'message_ignored_group_not_in_cache', { correlationId });
+        return;
+      }
+
+      if (currentGroupName !== groupName) {
+        log('info', 'message_ignored_other_group', { correlationId });
+        return;
+      }
+    }
 
     if (!temTextoValido && !temImagem) {
       log('info', 'message_ignored_empty', { correlationId });
       return;
     }
 
-    const pendingConsultation = pendingConsultationRequests.get(accountListRequestKey);
     if (pendingConsultation && temTextoValido && !temImagem) {
       const respostaNormalizada = textoMensagem.toLocaleLowerCase('pt-BR');
       if (pendingConsultation.state === consultationRequestStates.MENU) {
@@ -473,6 +632,19 @@ async function processMessage(msg, correlationId = randomUUID()) {
       }
 
       if (pendingConsultation.state === consultationRequestStates.PRODUCT_SEARCH) {
+        if (notinhasGroup && ['sair', 'menu'].includes(respostaNormalizada)) {
+          clearPendingConsultationRequest(accountListRequestKey);
+          stage = 'send_product_search_cancelled';
+          await sendBotReply(
+            msg,
+            chatId,
+            notinhasConsultationEndedPrompt,
+            correlationId,
+            'product_search_cancelled',
+          );
+          return;
+        }
+
         if (respostaNormalizada === 'menu') {
           setPendingConsultationRequest(accountListRequestKey, consultationRequestStates.MENU);
           stage = 'send_consultation_menu';
@@ -486,14 +658,21 @@ async function processMessage(msg, correlationId = randomUUID()) {
           setPendingConsultationRequest(
             accountListRequestKey,
             consultationRequestStates.PRODUCT_SEARCH,
+            notifyNotinhasConsultationTimeout,
           );
           stage = 'search_products';
-          const productResults = await searchProducts(textoMensagem, correlationId);
+          const productResults = await searchProducts(
+            textoMensagem,
+            correlationId,
+            notinhasGroup,
+          );
           stage = 'send_product_search_results';
           await sendBotReply(
             msg,
             chatId,
-            `${productResults}\n\n${productSearchContinuePrompt}`,
+            `${productResults}\n\n${notinhasGroup
+              ? notinhasProductSearchContinuePrompt
+              : productSearchContinuePrompt}`,
             correlationId,
             'product_search_results',
           );
@@ -514,6 +693,12 @@ async function processMessage(msg, correlationId = randomUUID()) {
       return;
     }
 
+    if (notinhasGroup) {
+      clearPendingConsultationRequest(accountListRequestKey);
+      await registrarNotinha();
+      return;
+    }
+
     clearPendingConsultationRequest(accountListRequestKey);
     log('info', 'message_accepted', { correlationId, hasImage: temImagem });
     stage = 'resolve_sender';
@@ -528,31 +713,10 @@ async function processMessage(msg, correlationId = randomUUID()) {
     let imagemBase64 = null;
 
     if (temImagem) {
-      let media;
-      const imageDownloadStartedAt = Date.now();
-      try {
-        stage = 'download_image';
-        log('info', 'image_download_started', { correlationId });
-        media = await msg.downloadMedia();
-      } catch (error) {
-        log('error', 'image_download_failed', {
-          correlationId,
-          durationMs: Date.now() - imageDownloadStartedAt,
-          ...getErrorDetails(error),
-        });
-        throw error;
-      }
-
-      if (!media || !media.mimetype?.startsWith('image/')) {
-        log('error', 'image_download_invalid_result', { correlationId });
-        return;
-      }
+      stage = 'download_image';
+      const media = await downloadImageMedia(msg, correlationId);
+      if (!media) return;
       imagemBase64 = media.data;
-      log('info', 'image_download_completed', {
-        correlationId,
-        mimeType: media.mimetype,
-        durationMs: Date.now() - imageDownloadStartedAt,
-      });
     }
 
     stage = 'webhook_request';
